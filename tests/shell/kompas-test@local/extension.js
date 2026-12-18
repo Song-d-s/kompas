@@ -935,6 +935,13 @@ const CHECKS = [
     ['overview-hides', overviewHides],
     ['window-closed', windowClosed],
     ['window-cleanup', windowCleanup],
+    ['provider-results', providerResults],
+    ['provider-slow', providerSlow],
+    ['provider-subsearch', providerSubsearch],
+    ['provider-activate', providerActivate],
+    ['provider-disabled', providerDisabled],
+    ['provider-fails', providerFails],
+    ['provider-not-running', providerNotRunning],
 ];
 
 function saveScreenshot(actor, name) {
@@ -1014,6 +1021,228 @@ async function screenshots() {
     }
 }
 
+// Two invented search providers on the shell's own session connection. The harness writes
+// their .ini files and disables the host's providers in the throwaway settings.
+const PROVIDER_BUS_NAME = 'local.kompas.TestProvider';
+const PROVIDER_TERM = 'kompasprob';
+const FAST_PROVIDER = 'kompas-test-app.desktop';
+const SLOW_PROVIDER = 'kompas-launch-app.desktop';
+const PROVIDER_XML = `<node><interface name="org.gnome.Shell.SearchProvider2">
+<method name="GetInitialResultSet"><arg type="as" direction="in"/><arg type="as" direction="out"/></method>
+<method name="GetSubsearchResultSet"><arg type="as" direction="in"/><arg type="as" direction="in"/><arg type="as" direction="out"/></method>
+<method name="GetResultMetas"><arg type="as" direction="in"/><arg type="aa{sv}" direction="out"/></method>
+<method name="ActivateResult"><arg type="s" direction="in"/><arg type="as" direction="in"/><arg type="u" direction="in"/></method>
+<method name="LaunchSearch"><arg type="as" direction="in"/><arg type="u" direction="in"/></method>
+</interface></node>`;
+
+function providerResultId(desktopId, id) {
+    return `provider:${desktopId}:${id}`;
+}
+
+// The fast provider answers at once; the slow one holds its answer until a check releases it.
+function makeProvider(ids, slow) {
+    const state = { calls: [], activated: [], pending: [] };
+    const answer = (terms) => (terms.join(' ').includes(PROVIDER_TERM) ? ids : []);
+    const reply = (invocation, terms) => {
+        const found = answer(terms);
+        if (slow && found.length > 0) state.pending.push({ invocation, found });
+        else invocation.return_value(new GLib.Variant('(as)', [found]));
+    };
+    state.release = () => {
+        for (const { invocation, found } of state.pending.splice(0)) invocation.return_value(new GLib.Variant('(as)', [found]));
+    };
+    const impl = {
+        GetInitialResultSetAsync([terms], invocation) {
+            state.calls.push('GetInitialResultSet');
+            reply(invocation, terms);
+        },
+        GetSubsearchResultSetAsync([, terms], invocation) {
+            state.calls.push('GetSubsearchResultSet');
+            reply(invocation, terms);
+        },
+        GetResultMetasAsync([wanted], invocation) {
+            const metas = wanted.map((id) => ({
+                id: new GLib.Variant('s', id),
+                name: new GLib.Variant('s', `Probe ${id}`),
+                description: new GLib.Variant('s', 'Invented provider result'),
+            }));
+            invocation.return_value(new GLib.Variant('(aa{sv})', [metas]));
+        },
+        ActivateResultAsync([id, terms], invocation) {
+            state.activated.push({ id, terms });
+            invocation.return_value(null);
+        },
+        LaunchSearchAsync(_params, invocation) {
+            invocation.return_value(null);
+        },
+    };
+    state.exported = Gio.DBusExportedObject.wrapJSObject(PROVIDER_XML, impl);
+    return state;
+}
+
+const BROKEN_TERM = 'kompasbroken';
+const BROKEN_ERROR = 'local.kompas.Error.Broken';
+const ABSENT_PROVIDER = 'local.kompas.TestWindow.desktop';
+const ABSENT_BUS_NAME = 'local.kompas.AbsentProvider';
+
+// Fails with a D-Bus error whose message must never reach the log.
+function makeBrokenProvider() {
+    const fail = (terms, invocation) => {
+        if (terms.join(' ').includes(BROKEN_TERM)) invocation.return_dbus_error(BROKEN_ERROR, `secret detail ${BROKEN_TERM}`);
+        else invocation.return_value(new GLib.Variant('(as)', [[]]));
+    };
+    const impl = {
+        GetInitialResultSetAsync([terms], invocation) {
+            fail(terms, invocation);
+        },
+        GetSubsearchResultSetAsync([, terms], invocation) {
+            fail(terms, invocation);
+        },
+    };
+    return Gio.DBusExportedObject.wrapJSObject(PROVIDER_XML, impl);
+}
+
+const testProviders = {
+    fast: makeProvider(['probe-one', 'probe-two'], false),
+    slow: makeProvider(['slow-one'], true),
+};
+const brokenProvider = makeBrokenProvider();
+
+async function startTestProviders() {
+    testProviders.fast.exported.export(Gio.DBus.session, '/local/kompas/TestProvider');
+    testProviders.slow.exported.export(Gio.DBus.session, '/local/kompas/SlowProvider');
+    brokenProvider.export(Gio.DBus.session, '/local/kompas/BrokenProvider');
+    let owned = false;
+    Gio.bus_own_name_on_connection(Gio.DBus.session, PROVIDER_BUS_NAME, Gio.BusNameOwnerFlags.NONE, () => {
+        owned = true;
+    }, null);
+    await waitFor(`the bus name ${PROVIDER_BUS_NAME}`, () => owned);
+}
+
+function resetTestProviders() {
+    for (const provider of Object.values(testProviders)) {
+        provider.release();
+        provider.calls.length = 0;
+        provider.activated.length = 0;
+    }
+}
+
+async function withProviderQuery(query, body) {
+    resetTestProviders();
+    const target = requirePopup();
+    target.open();
+    await waitFor('the popup to open', () => target.isOpen);
+    try {
+        target.setQuery(query);
+        await body(target);
+    } finally {
+        target.close();
+        resetTestProviders();
+    }
+}
+
+async function providerResults() {
+    await withProviderQuery('kompasprobe', async (target) => {
+        await searchFor(target, 'kompasprobe', providerResultId(FAST_PROVIDER, 'probe-two'));
+        const parts = rowParts(target, providerResultId(FAST_PROVIDER, 'probe-one'));
+        assert(parts.kind === 'system-search-symbolic', `provider row kind icon: ${parts.kind}`);
+        assert(parts.description === 'Invented provider result', `provider row line 2: ${parts.description}`);
+    });
+}
+
+async function providerSlow() {
+    await withProviderQuery('kompasprobe', async (target) => {
+        const fastId = providerResultId(FAST_PROVIDER, 'probe-one');
+        const slowId = providerResultId(SLOW_PROVIDER, 'slow-one');
+        await searchFor(target, 'kompasprobe', fastId);
+        await waitFor('the slow provider to hold a query', () => testProviders.slow.pending.length > 0);
+        assert(!target.resultIds.includes(slowId), 'the slow result is listed before its provider answered');
+        assert(selectedRow() === target.resultIds.indexOf(fastId), `row ${selectedRow()} is selected, not ${fastId}`);
+        testProviders.slow.release();
+        await searchFor(target, 'kompasprobe', slowId);
+        // The slow group sorts first (Kompas Launch App), and the selection stays on its result.
+        assert(selectedRow() === target.resultIds.indexOf(fastId), `the selection moved off ${fastId} to row ${selectedRow()}`);
+    });
+}
+
+async function providerSubsearch() {
+    await withProviderQuery('kompasprob', async (target) => {
+        await searchFor(target, 'kompasprob', providerResultId(FAST_PROVIDER, 'probe-one'));
+        target.setQuery('kompasprobe');
+        await waitFor('a subsearch call', () => testProviders.fast.calls.includes('GetSubsearchResultSet'));
+        await searchFor(target, 'kompasprobe', providerResultId(FAST_PROVIDER, 'probe-one'));
+    });
+}
+
+async function providerActivate() {
+    await withProviderQuery('kompasprobe', async (target) => {
+        const id = providerResultId(FAST_PROVIDER, 'probe-one');
+        await searchFor(target, 'kompasprobe', id);
+        await withDevice(Clutter.InputDeviceType.KEYBOARD_DEVICE, async (keyboard) => {
+            const index = target.resultIds.indexOf(id);
+            for (let step = 0; step < index; step++) tapKey(keyboard, Clutter.KEY_Down);
+            await waitFor(`row ${index} to be selected`, () => selectedRow() === index);
+            tapKey(keyboard, Clutter.KEY_Return);
+        });
+        await waitFor('ActivateResult on the fast provider', () => testProviders.fast.activated.length > 0);
+        const [{ id: activated, terms }] = testProviders.fast.activated;
+        assert(activated === 'probe-one', `ActivateResult got ${activated}`);
+        assert(terms.join(' ') === 'kompasprobe', `ActivateResult got the terms [${terms.join(', ')}]`);
+    });
+}
+
+async function providerFails() {
+    const before = kompasLogLines(BROKEN_ERROR);
+    await withProviderQuery(BROKEN_TERM, async () => {
+        await waitFor(`a Kompas log line that names ${BROKEN_ERROR}`, () => kompasLogLines(BROKEN_ERROR) > before);
+        assert(kompasLogLines('secret detail') === 0, 'the log line carries the D-Bus error message');
+    });
+}
+
+// Calls the absent provider the way Kompas does; the bus answers in order, so once this call
+// failed, Kompas's earlier call for the same query has failed too.
+function callAbsentProvider() {
+    return new Promise((resolve) => {
+        Gio.DBus.session.call(ABSENT_BUS_NAME, '/local/kompas/AbsentProvider', 'org.gnome.Shell.SearchProvider2', 'GetInitialResultSet',
+            new GLib.Variant('(as)', [['kompasprobe']]), null, Gio.DBusCallFlags.NO_AUTO_START, -1, null, (connection, result) => {
+                try {
+                    connection.call_finish(result);
+                    resolve('answered');
+                } catch (error) {
+                    resolve(error.matches(Gio.DBusError, Gio.DBusError.NAME_HAS_NO_OWNER) || error.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN) ? 'no owner' : describe(error));
+                }
+            });
+    });
+}
+
+async function providerNotRunning() {
+    const before = kompasLogLines(ABSENT_PROVIDER);
+    await withProviderQuery('kompasprobe', async (target) => {
+        await searchFor(target, 'kompasprobe', providerResultId(FAST_PROVIDER, 'probe-one'));
+        const answer = await callAbsentProvider();
+        assert(answer === 'no owner', `the absent provider's bus name answered: ${answer}`);
+        await idle();
+        assert(kompasLogLines(ABSENT_PROVIDER) === before, 'Kompas logged a provider that is not running');
+    });
+}
+
+async function providerDisabled() {
+    const settings = new Gio.Settings({ schema_id: 'org.gnome.desktop.search-providers' });
+    const disabled = settings.get_strv('disabled');
+    settings.set_strv('disabled', [...disabled, FAST_PROVIDER]);
+    try {
+        await withProviderQuery('kompasprobe', async (target) => {
+            await waitFor('the slow provider to hold a query', () => testProviders.slow.pending.length > 0);
+            testProviders.slow.release();
+            await searchFor(target, 'kompasprobe', providerResultId(SLOW_PROVIDER, 'slow-one'));
+            assert(testProviders.fast.calls.length === 0, `the disabled provider got ${testProviders.fast.calls.join(', ')}`);
+            assert(!target.resultIds.some((id) => id.startsWith(`provider:${FAST_PROVIDER}:`)), 'a disabled provider result is listed');
+        });
+    } finally {
+        settings.set_strv('disabled', disabled);
+    }
+}
+
 async function runChecks() {
     if (Main.layoutManager._startingUp) {
         await new Promise((resolve) => {
@@ -1027,6 +1256,7 @@ async function runChecks() {
     Main.overview.hide();
     await waitFor('the overview to hide', () => !Main.overview.visible && !Main.overview.animationInProgress);
     await waitFor('Kompas to be active', () => kompas()?.state === ExtensionState.ACTIVE);
+    await startTestProviders();
 
     for (const [name, check] of CHECKS) {
         try {
