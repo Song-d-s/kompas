@@ -20,10 +20,9 @@ import {
     kompasActors,
     kompasLogLines,
     popup,
+    pressShortcut,
     requirePopup,
-    sendKey,
     setFixtureState,
-    tapKey,
     waitFor,
     waitForState,
     withKeyboard,
@@ -97,13 +96,6 @@ async function disableWhileOpen() {
         await waitFor('Kompas to become active again', () => kompas().state === ExtensionState.ACTIVE);
     }
     assert(popup(), 'popup missing after re-enable');
-}
-
-// Super+slash is the schema default of kompas-toggle.
-function pressShortcut(keyboard) {
-    sendKey(keyboard, Clutter.KEY_Super_L, Clutter.KeyState.PRESSED);
-    tapKey(keyboard, Clutter.KEY_slash);
-    sendKey(keyboard, Clutter.KEY_Super_L, Clutter.KeyState.RELEASED);
 }
 
 // The xkb keycode of the slash key, which the harness's layout puts on KEY_SLASH (53) in
