@@ -1,5 +1,7 @@
 # Kompas
 
+[![CI](https://github.com/sophiedkk/kompas/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sophiedkk/kompas/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/sophiedkk/kompas)](https://github.com/sophiedkk/kompas/releases) [![GNOME Shell](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsophiedkk%2Fkompas%2Fmain%2Fmetadata.json&query=%24%5B%27shell-version%27%5D%5B*%5D&label=GNOME%20Shell)](https://github.com/sophiedkk/kompas/blob/main/metadata.json) [![License](https://img.shields.io/github/license/sophiedkk/kompas)](https://github.com/sophiedkk/kompas/blob/main/LICENSE)
+
 ![The Kompas popup over the desktop, searching for "bro": Tor Browser, Firefox and Chromium as app results, then a Settings group with Network and Wi-Fi, and a Characters group with Broken Bar.](docs/screenshot.png)
 
 Kompas is a keyboard launcher for GNOME Shell. You press a shortcut, type a
